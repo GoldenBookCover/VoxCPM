@@ -8,16 +8,18 @@ Inputs:
 Pipeline:
   1. Cut the source audio into per-line reference clips using the source SRT.
   2. For every line of the target SRT, pick the matching source clip (by time overlap)
-     and synthesize the translated text in hi-fi mode:
-         prompt_wav_path = clip, prompt_text = source text, reference_wav_path = clip
-  3. Trim silence, fit each generated clip into its subtitle slot (speed up / pad),
-     and place it on a timeline as long as the source audio.
+     and synthesize the translated text. Cloning mode is chosen with --mode:
+         hifi (default)  prompt_wav_path = clip, prompt_text = source text, reference_wav_path = clip
+         continuation    prompt_wav_path = clip, prompt_text = source text
+         clone           reference_wav_path = clip   (source text is not used)
+  3. Concatenate the generated segments in order into one audio file, with
+     --interval-silence ms of silence between them (like IndexTTS2). SRT timestamps are not used.
 
 Outputs (in --out-dir):
   refs/0001.wav ...      reference clips cut from the source audio
   segments/0001.wav ...  raw synthesized lines (reused on re-run unless --overwrite)
-  dubbed.wav             the assembled dubbing track
-  manifest.json          per-line details (reference used, durations, speed factor)
+  dubbed.wav             all generated lines concatenated
+  manifest.json          per-line details (reference used, duration)
 
 Example:
   python scripts/dubbing.py --audio input.wav --src-srt zh.srt --tgt-srt en.srt --out-dir dub_out
@@ -113,34 +115,6 @@ def usable_ref(idx: int, src_cues: list[Cue], min_sec: float) -> int:
 
 
 # --------------------------------------------------------------------------- #
-# Audio helpers
-# --------------------------------------------------------------------------- #
-
-
-def rms(x: np.ndarray) -> float:
-    return float(np.sqrt(np.mean(np.square(x)))) if x.size else 0.0
-
-
-def fit_to_slot(wav: np.ndarray, sr: int, slot: float, max_speed: float) -> tuple[np.ndarray, float]:
-    """Speed up (pitch-preserving) up to max_speed so wav fits in `slot` seconds."""
-    dur = len(wav) / sr
-    if slot <= 0 or dur <= slot:
-        return wav, 1.0
-    rate = min(dur / slot, max_speed)
-    if rate > 1.01:
-        wav = librosa.effects.time_stretch(wav, rate=rate)
-    return wav, rate
-
-
-def fade_out(wav: np.ndarray, sr: int, ms: float = 30.0) -> np.ndarray:
-    n = min(len(wav), int(sr * ms / 1000))
-    if n > 0:
-        wav = wav.copy()
-        wav[-n:] *= np.linspace(1.0, 0.0, n, dtype=wav.dtype)
-    return wav
-
-
-# --------------------------------------------------------------------------- #
 # Main
 # --------------------------------------------------------------------------- #
 
@@ -155,24 +129,29 @@ def main():
     ap.add_argument("--device", default=None, help="cuda / cuda:0 / cpu / mps (default: auto)")
     ap.add_argument("--no-optimize", action="store_true", help="Disable torch.compile (faster startup)")
     ap.add_argument("--denoise", action="store_true", help="Denoise reference clips before cloning")
+    ap.add_argument("--mode", choices=["hifi", "continuation", "clone"], default="hifi",
+                    help="hifi: prompt_wav+prompt_text+reference_wav (default); "
+                         "continuation: prompt_wav+prompt_text only; "
+                         "clone: reference_wav only (source transcript not needed)")
     ap.add_argument("--no-reference", action="store_true",
-                    help="Use only prompt_wav+prompt_text (skip reference_wav_path)")
+                    help="Deprecated alias for --mode continuation")
     ap.add_argument("--cfg", type=float, default=2.0)
     ap.add_argument("--steps", type=int, default=10, help="Inference timesteps")
     ap.add_argument("--seed", type=int, default=None)
     ap.add_argument("--pad", type=float, default=0.05, help="Seconds of context added around each reference cut")
     ap.add_argument("--min-ref-sec", type=float, default=1.5,
                     help="References shorter than this borrow the nearest longer source line")
-    ap.add_argument("--max-speed", type=float, default=1.35,
-                    help="Max speed-up to fit a line into its slot (1.0 disables stretching)")
-    ap.add_argument("--allow-overflow", action="store_true",
-                    help="Let lines run into the gap before the next subtitle instead of being cut")
-    ap.add_argument("--no-loudness-match", action="store_true", help="Don't match each line's RMS to its reference")
-    ap.add_argument("--mix-original", type=float, default=0.0,
-                    help="Also write dubbed_mix.wav with the original audio mixed in at this gain (e.g. 0.15)")
+    ap.add_argument("--interval-silence", type=int, default=200,
+                    help="Milliseconds of silence between concatenated segments (0 = none)")
     ap.add_argument("--overwrite", action="store_true", help="Re-synthesize lines that already exist")
     ap.add_argument("--only", type=str, default=None, help="Only (re)generate these target line numbers, e.g. 3,7,12")
     args = ap.parse_args()
+    if args.no_reference:
+        if args.mode == "clone":
+            ap.error("--no-reference conflicts with --mode clone")
+        args.mode = "continuation"
+    use_prompt = args.mode in ("hifi", "continuation")
+    use_reference = args.mode in ("hifi", "clone")
 
     # Subtitle text is printed to the console; avoid UnicodeEncodeError on cp1252/gbk consoles.
     for stream in (sys.stdout, sys.stderr):
@@ -185,7 +164,7 @@ def main():
     tgt_cues = parse_srt(args.tgt_srt)
     if not src_cues or not tgt_cues:
         sys.exit("Empty or unparsable SRT file.")
-    print(f"Source cues: {len(src_cues)}  Target cues: {len(tgt_cues)}", file=sys.stderr)
+    print(f"Source cues: {len(src_cues)}  Target cues: {len(tgt_cues)}  Mode: {args.mode}", file=sys.stderr)
 
     ref_dir = os.path.join(args.out_dir, "refs")
     seg_dir = os.path.join(args.out_dir, "segments")
@@ -194,8 +173,7 @@ def main():
 
     # 1. Cut reference clips --------------------------------------------------
     src_wav, src_sr = librosa.load(args.audio, sr=None, mono=True)
-    total_sec = len(src_wav) / src_sr
-    ref_paths, ref_rms = [], []
+    ref_paths = []
     for c in src_cues:
         a = max(0, int((c.start - args.pad) * src_sr))
         b = min(len(src_wav), int((c.end + args.pad) * src_sr))
@@ -203,7 +181,6 @@ def main():
         p = os.path.join(ref_dir, f"{c.index:04d}.wav")
         sf.write(p, clip, src_sr)
         ref_paths.append(p)
-        ref_rms.append(rms(clip))
     print(f"Wrote {len(ref_paths)} reference clips to {ref_dir}", file=sys.stderr)
 
     # 2. Load model -------------------------------------------------------------
@@ -218,11 +195,11 @@ def main():
     sr = model.tts_model.sample_rate
     only = {int(x) for x in args.only.split(",")} if args.only else None
 
-    timeline = np.zeros(int(np.ceil(max(total_sec, tgt_cues[-1].end + 1.0) * sr)), dtype=np.float32)
+    wavs: list[np.ndarray] = []
     manifest = []
 
-    # 3. Synthesize + place ---------------------------------------------------
-    for k, t in enumerate(tgt_cues):
+    # 3. Synthesize + concatenate ---------------------------------------------
+    for t in tgt_cues:
         si = usable_ref(match_source(t, src_cues), src_cues, args.min_ref_sec)
         s = src_cues[si]
         seg_path = os.path.join(seg_dir, f"{t.index:04d}.wav")
@@ -232,9 +209,9 @@ def main():
             print(f"[{t.index}/{len(tgt_cues)}] ref#{s.index} | {t.text}", file=sys.stderr)
             wav = model.generate(
                 text=t.text,
-                prompt_wav_path=ref_paths[si],
-                prompt_text=s.text,
-                reference_wav_path=None if args.no_reference else ref_paths[si],
+                prompt_wav_path=ref_paths[si] if use_prompt else None,
+                prompt_text=s.text if use_prompt else None,
+                reference_wav_path=ref_paths[si] if use_reference else None,
                 cfg_value=args.cfg,
                 inference_timesteps=args.steps,
                 denoise=args.denoise,
@@ -244,67 +221,32 @@ def main():
         else:
             wav, _ = librosa.load(seg_path, sr=sr, mono=True)
 
-        wav = np.asarray(wav, dtype=np.float32)
-        raw_dur = len(wav) / sr
-        trimmed, _ = librosa.effects.trim(wav, top_db=40)
-        if trimmed.size:
-            wav = trimmed
-
-        if not args.no_loudness_match and ref_rms[si] > 0 and rms(wav) > 0:
-            wav = wav * (ref_rms[si] / rms(wav))
-
-        slot = t.end - t.start
-        next_start = tgt_cues[k + 1].start if k + 1 < len(tgt_cues) else timeline.size / sr
-        hard_limit = (next_start - t.start) if args.allow_overflow else slot
-        wav, speed = fit_to_slot(wav, sr, slot, args.max_speed)
-        truncated = False
-        max_n = int(max(hard_limit, slot) * sr)
-        if len(wav) > max_n:
-            wav = fade_out(wav[:max_n], sr)
-            truncated = True
-
-        a = int(t.start * sr)
-        b = min(a + len(wav), timeline.size)
-        timeline[a:b] += wav[: b - a]
+        wav = np.asarray(wav, dtype=np.float32).reshape(-1)
+        wavs.append(wav)
 
         manifest.append({
             "target": asdict(t),
+            "mode": args.mode if need_gen else "reused",
             "reference": {"index": s.index, "text": s.text, "path": ref_paths[si]},
-            "generated_sec": round(raw_dur, 3),
-            "placed_sec": round(len(wav) / sr, 3),
-            "slot_sec": round(slot, 3),
-            "speed": round(speed, 3),
-            "truncated": truncated,
+            "generated_sec": round(len(wav) / sr, 3),
         })
-        if truncated:
-            print(f"  ! line {t.index} truncated (consider shortening the translation or --allow-overflow)",
-                  file=sys.stderr)
 
     # 4. Write outputs ----------------------------------------------------------
-    peak = float(np.max(np.abs(timeline))) if timeline.size else 0.0
-    if peak > 0.99:
-        timeline *= 0.99 / peak
+    # Same as IndexTTS2 infer_v2: segment, silence, segment, ..., then concatenate.
+    sil = np.zeros(int(sr * max(args.interval_silence, 0) / 1000.0), dtype=np.float32)
+    pieces = []
+    for i, w in enumerate(wavs):
+        pieces.append(w)
+        if i < len(wavs) - 1 and sil.size:
+            pieces.append(sil)
+    dubbed = np.concatenate(pieces)
     out_path = os.path.join(args.out_dir, "dubbed.wav")
-    sf.write(out_path, timeline, sr)
+    sf.write(out_path, dubbed, sr)
     print(f"Dubbed track: {out_path}", file=sys.stderr)
-
-    if args.mix_original > 0:
-        orig = librosa.resample(src_wav, orig_sr=src_sr, target_sr=sr) if src_sr != sr else src_wav
-        mix = timeline.copy()
-        n = min(len(orig), len(mix))
-        mix[:n] += args.mix_original * orig[:n]
-        peak = float(np.max(np.abs(mix)))
-        if peak > 0.99:
-            mix *= 0.99 / peak
-        mix_path = os.path.join(args.out_dir, "dubbed_mix.wav")
-        sf.write(mix_path, mix, sr)
-        print(f"Mixed track:  {mix_path}", file=sys.stderr)
 
     with open(os.path.join(args.out_dir, "manifest.json"), "w", encoding="utf-8") as f:
         json.dump(manifest, f, ensure_ascii=False, indent=2)
-    n_trunc = sum(m["truncated"] for m in manifest)
-    n_fast = sum(m["speed"] > 1.01 for m in manifest)
-    print(f"Done. {len(manifest)} lines, {n_fast} sped up, {n_trunc} truncated.", file=sys.stderr)
+    print(f"Done. {len(manifest)} lines, {len(dubbed) / sr:.1f}s total.", file=sys.stderr)
 
 
 if __name__ == "__main__":
