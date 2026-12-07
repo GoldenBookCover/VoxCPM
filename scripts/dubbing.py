@@ -17,9 +17,9 @@ Pipeline:
 
 Outputs (in --out-dir):
   refs/0001.wav ...      reference clips cut from the source audio
-  segments/0001.wav ...  raw synthesized lines (reused on re-run unless --overwrite)
-  dubbed.wav             all generated lines concatenated
-  manifest.json          per-line details (reference used, duration)
+  segments/0001_<mode>.wav ...  raw synthesized lines (reused within the same mode unless --overwrite)
+  dubbed_<mode>.wav             all generated lines concatenated
+  manifest_<mode>.json          per-line details (reference used, duration)
 
 Example:
   python scripts/dubbing.py --audio input.wav --src-srt zh.srt --tgt-srt en.srt --out-dir dub_out
@@ -141,8 +141,8 @@ def main():
     ap.add_argument("--pad", type=float, default=0.05, help="Seconds of context added around each reference cut")
     ap.add_argument("--min-ref-sec", type=float, default=1.5,
                     help="References shorter than this borrow the nearest longer source line")
-    ap.add_argument("--interval-silence", type=int, default=200,
-                    help="Milliseconds of silence between concatenated segments (0 = none)")
+    ap.add_argument("--interval-silence", type=int, default=500,
+                    help="Milliseconds of silence between concatenated segments (default: 500, 0 = none)")
     ap.add_argument("--overwrite", action="store_true", help="Re-synthesize lines that already exist")
     ap.add_argument("--only", type=str, default=None, help="Only (re)generate these target line numbers, e.g. 3,7,12")
     args = ap.parse_args()
@@ -202,7 +202,7 @@ def main():
     for t in tgt_cues:
         si = usable_ref(match_source(t, src_cues), src_cues, args.min_ref_sec)
         s = src_cues[si]
-        seg_path = os.path.join(seg_dir, f"{t.index:04d}.wav")
+        seg_path = os.path.join(seg_dir, f"{t.index:04d}_{args.mode}.wav")
         need_gen = args.overwrite or not os.path.exists(seg_path) or (only is not None and t.index in only)
 
         if need_gen:
@@ -240,11 +240,11 @@ def main():
         if i < len(wavs) - 1 and sil.size:
             pieces.append(sil)
     dubbed = np.concatenate(pieces)
-    out_path = os.path.join(args.out_dir, "dubbed.wav")
+    out_path = os.path.join(args.out_dir, f"dubbed_{args.mode}.wav")
     sf.write(out_path, dubbed, sr)
     print(f"Dubbed track: {out_path}", file=sys.stderr)
 
-    with open(os.path.join(args.out_dir, "manifest.json"), "w", encoding="utf-8") as f:
+    with open(os.path.join(args.out_dir, f"manifest_{args.mode}.json"), "w", encoding="utf-8") as f:
         json.dump(manifest, f, ensure_ascii=False, indent=2)
     print(f"Done. {len(manifest)} lines, {len(dubbed) / sr:.1f}s total.", file=sys.stderr)
 
