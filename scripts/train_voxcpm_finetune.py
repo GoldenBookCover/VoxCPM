@@ -32,6 +32,7 @@ import json
 from voxcpm.model import VoxCPMModel, VoxCPM2Model
 from voxcpm.model.voxcpm import LoRAConfig as LoRAConfigV1
 from voxcpm.model.voxcpm2 import LoRAConfig as LoRAConfigV2
+from voxcpm.model.utils import get_dtype
 from voxcpm.training import (
     Accelerator,
     BatchProcessor,
@@ -39,6 +40,49 @@ from voxcpm.training import (
     build_dataloader,
     load_audio_text_datasets,
 )
+
+
+# Folder name (lower-case) -> HuggingFace repo, used when hf_model_id is not set
+_KNOWN_REPOS = {
+    "voxcpm2": "openbmb/VoxCPM2",
+    "voxcpm1.5": "openbmb/VoxCPM1.5",
+    "voxcpm-0.5b": "openbmb/VoxCPM-0.5B",
+}
+
+
+def _pretrained_complete(path: Path) -> bool:
+    return (path / "config.json").is_file() and (
+        (path / "audiovae.safetensors").is_file() or (path / "audiovae.pth").is_file()
+    )
+
+
+def ensure_pretrained(pretrained_path: str, hf_model_id: str = "") -> None:
+    """Download the model into pretrained_path from HuggingFace if it is missing or incomplete.
+
+    The repo is hf_model_id if given, otherwise inferred from the folder name
+    (e.g. pretrain/VoxCPM2/ -> openbmb/VoxCPM2). Already-downloaded files are skipped,
+    so an interrupted download resumes on the next run. Set HF_ENDPOINT to use a mirror.
+    """
+    path = Path(pretrained_path)
+    if _pretrained_complete(path):
+        return
+
+    repo_id = hf_model_id or _KNOWN_REPOS.get(path.name.lower())
+    if not repo_id:
+        raise FileNotFoundError(
+            f"Pretrained model not found at '{pretrained_path}' and the HuggingFace repo cannot be inferred "
+            f"from the folder name. Set hf_model_id in the config (e.g. \"openbmb/VoxCPM2\") "
+            f"or download the model manually."
+        )
+
+    from huggingface_hub import snapshot_download
+
+    print(f"Pretrained model not found or incomplete at '{path}', downloading {repo_id} ...", file=sys.stderr)
+    path.mkdir(parents=True, exist_ok=True)
+    snapshot_download(repo_id=repo_id, local_dir=str(path))
+    if not _pretrained_complete(path):
+        raise FileNotFoundError(f"Download of {repo_id} finished but '{path}' is still missing config.json or audiovae weights.")
+    print(f"Downloaded {repo_id} to '{path}'", file=sys.stderr)
 
 
 @argbind.bind(without_prefix=True)
@@ -66,6 +110,8 @@ def train(
     lora: dict = None,
     config_path: str = "",
     max_grad_norm: float = 0.0,  # gradient clipping; 0 = disabled (backward compat)
+    gradient_checkpointing: bool = True,  # recompute transformer layers in backward to save activation memory
+    lora_frozen_bf16: bool = True,  # LoRA only: store frozen base weights in the model dtype (bf16) instead of fp32
     # Distribution options (for LoRA checkpoints)
     hf_model_id: str = "",  # HuggingFace model ID (e.g., "openbmb/VoxCPM1.5")
     distribute: bool = False,  # If True, save hf_model_id as base_model; otherwise save pretrained_path
@@ -90,6 +136,11 @@ def train(
     writer = SummaryWriter(log_dir=str(tb_dir)) if accelerator.rank == 0 else None
     tracker = TrainingTracker(writer=writer, log_file=str(save_dir / "train.log"), rank=accelerator.rank)
 
+    # Download the pretrained model if pretrained_path is missing or incomplete
+    if accelerator.rank == 0:
+        ensure_pretrained(pretrained_path, hf_model_id)
+    accelerator.barrier()
+
     # Auto-detect model architecture from config.json
     with open(os.path.join(pretrained_path, "config.json"), "r", encoding="utf-8") as _f:
         _arch = json.load(_f).get("architecture", "voxcpm").lower()
@@ -101,6 +152,15 @@ def train(
         pretrained_path, optimize=False, training=True, lora_config=LoRAConfig(**lora) if lora else None
     )
     tokenizer = base_model.text_tokenizer
+
+    if lora and lora_frozen_bf16:
+        n_cast = cast_frozen_params(base_model, get_dtype(base_model.config.dtype))
+        if accelerator.rank == 0:
+            print(f"Cast {n_cast / 1e6:.1f}M frozen params to {base_model.config.dtype}", file=sys.stderr)
+    if gradient_checkpointing:
+        n_ckpt = enable_gradient_checkpointing(base_model)
+        if accelerator.rank == 0:
+            print(f"Gradient checkpointing enabled on {n_ckpt} transformer stacks", file=sys.stderr)
 
     expected_sr = base_model.audio_vae.sample_rate
     assert sample_rate == expected_sr, (
@@ -656,6 +716,48 @@ def generate_sample_audio(
                     unwrapped_model.eval()
             except Exception as e:
                 log(f"[Warning] Failed to restore model state: {e}")
+
+
+def cast_frozen_params(model: torch.nn.Module, dtype: torch.dtype) -> int:
+    """
+    Store frozen (requires_grad=False) weights in a low-precision dtype.
+
+    Under autocast these weights are cast to bf16 on every forward anyway, so keeping
+    an fp32 master copy only costs memory. Trainable (LoRA) params stay fp32 so the
+    optimizer still updates full-precision weights. The AudioVAE is left untouched.
+    """
+    n = 0
+    for name, param in model.named_parameters():
+        if param.requires_grad or name.startswith("audio_vae.") or param.dtype == dtype:
+            continue
+        if not param.is_floating_point():
+            continue
+        param.data = param.data.to(dtype)
+        n += param.numel()
+    return n
+
+
+def enable_gradient_checkpointing(model: torch.nn.Module) -> int:
+    """
+    Turn on per-layer activation checkpointing for every MiniCPM transformer stack
+    (base_lm, residual_lm, feat_encoder, feat_decoder DiT).
+
+    The DiT is skipped in mean_mode because its loss uses torch.func.jvp, which
+    does not compose with torch.utils.checkpoint.
+    """
+    from voxcpm.modules.minicpm4 import MiniCPMModel
+
+    skip = set()
+    feat_decoder = getattr(model, "feat_decoder", None)
+    if feat_decoder is not None and getattr(feat_decoder, "mean_mode", False):
+        skip = {id(m) for m in feat_decoder.modules()}
+
+    n = 0
+    for module in model.modules():
+        if isinstance(module, MiniCPMModel) and id(module) not in skip:
+            module.gradient_checkpointing = True
+            n += 1
+    return n
 
 
 def load_checkpoint(model, optimizer, scheduler, save_dir: Path, rank: int = 0):
